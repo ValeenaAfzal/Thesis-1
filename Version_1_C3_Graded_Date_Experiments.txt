@@ -1,0 +1,540 @@
+THESIS 1 — VERSION 1
+OUR FIRST EXTENSION: C3 GRADED DATE MATCHING
+============================================
+
+Status:
+C3 is the first extension that has been implemented and experimentally tested.
+The results in this document are development-split results, not final test-set
+results.
+
+This document explains the input data, the weakness in plain FLORA, the C3
+rule, where it changes FLORA, the experiments, the outputs and the results.
+
+
+1. THE MAIN IDEA
+----------------
+
+We use FLORA to align disaster-event knowledge graphs from two sources:
+
+- ReliefWeb
+- EM-DAT
+
+The same disaster may be described by both sources, but the sources may record
+slightly different dates.
+
+Example:
+
+    ReliefWeb: 21 July 2023
+    EM-DAT:    24 July 2023
+
+A human can see that these dates are close and that the records may describe
+the same disaster.
+
+Plain FLORA's date matching is strict. Two different full dates receive a
+score of zero, even if they are only a few days apart.
+
+C3 changes the question from:
+
+    "Are these dates exactly equal?"
+
+to:
+
+    "How close are these dates?"
+
+C3 gives a graded similarity score based on date precision and the distance
+between the dates.
+
+
+2. INPUTS: WHAT GOES INTO THE EXPERIMENT?
+-----------------------------------------
+
+Graph A — ReliefWeb knowledge graph
+- 943 event entities.
+- Facts include label, country, hazardType and eventDate.
+
+Graph B — EM-DAT knowledge graph
+- 3,933 record entities.
+- Facts include label, startDate, disasterType, disasterSubtype, country,
+  location and origin.
+- EM-DAT has one row per country in the relevant representation.
+
+Gold matches
+- ReliefWeb and EM-DAT pairs that share a GLIDE number.
+- These gold matches are used only to evaluate the predictions.
+- They are not given to FLORA as input for matching.
+
+Development split
+- 232 events in the development split.
+- 195 of these have a gold match.
+
+Example input facts:
+
+    reliefweb:event/51662
+        eventDate
+        "2023-07-21"^^xsd:date
+
+    emdat:event/...
+        startDate
+        "2023-07-24"^^xsd:date
+
+Fair-comparison setup:
+Before the C3 experiments, the graphs, embeddings, gold matches, data split
+and scoring code were frozen. Their SHA-256 fingerprints are recorded in a
+manifest and checked by the notebooks.
+
+Therefore, plain FLORA and FLORA + C3 use the same underlying inputs. The
+date-matching rule is the intended change.
+
+The EM-DAT graphs themselves may not be distributable, so they are not
+included in this repository.
+
+
+3. WHY PLAIN FLORA STRUGGLES ON THIS DATA
+----------------------------------------
+
+Consider:
+
+    ReliefWeb                         EM-DAT
+    Date: 21 July 2023                 Date: 24 July 2023
+    Country: Pakistan                  Country: Pakistan
+    Hazard: Flood                      Type: Flood
+
+Country and hazard/type agree. However, many disaster records can share the
+same country and hazard type. These facts may not identify one particular
+event.
+
+The date could provide more useful evidence, but plain FLORA gives the two
+different full dates a score of zero.
+
+This weak date evidence can reduce the overall entity score because FLORA's
+main entity rule uses the minimum of its supporting conditions.
+
+The result is that the correct event may rank too low, while another event
+with less useful but matching information may rank higher.
+
+Plain FLORA's development results in the same non-compact storage mode used
+for C3 comparisons:
+
+    Precision = 0.475
+    Recall    = 0.497
+    F1        = 0.486
+    MRR       = 0.585
+    Hits@1    = 0.497
+
+A threshold-tuned plain-FLORA run achieved F1 = 0.578, using theta_e = 0.8.
+
+
+4. WHAT C3 CHANGES
+------------------
+
+Plain FLORA's date rule
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The original date rule gives:
+
+- 1 when the full dates are the same day;
+- 2/3 when one date is a month and the other is a day within that month;
+- 1/3 when one date is a year and the other is a date within that year;
+- 0 otherwise.
+
+For example:
+
+    2023-07-21 compared with 2023-07-24 -> 0
+
+C3's graded date rule
+~~~~~~~~~~~~~~~~~~~~
+
+C3 treats each date as a time interval:
+
+- 2023-07-21 represents that day.
+- 2023-07 represents the whole month.
+- 2023 represents the whole year.
+
+C3 then calculates:
+
+    similarity_C3(d1,d2) =
+        precision * max(0, 1 - gap/tau)
+
+Where:
+
+- precision = the precision score of the less detailed date:
+    day   = 1
+    month = 2/3
+    year  = 1/3
+
+- gap = the number of days separating the two date intervals.
+  If the intervals overlap, gap = 0.
+
+- tau (τ) = the maximum distance allowed for a non-zero graded score.
+
+A larger tau means dates farther apart can still receive some similarity.
+A smaller tau is stricter.
+
+Worked examples with tau = 30 days
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+1. Same day:
+
+    21 July vs 21 July
+    gap = 0
+    score = 1 * (1 - 0/30) = 1.00
+
+2. Three days apart:
+
+    21 July vs 24 July
+    gap = 3
+    score = 1 * (1 - 3/30) = 0.90
+
+3. Fifteen days apart:
+
+    21 July vs 5 August
+    gap = 15
+    score = 1 * (1 - 15/30) = 0.50
+
+4. Thirty-five days apart:
+
+    21 July vs 25 August
+    gap = 35
+    score = max(0, 1 - 35/30) = 0
+
+5. Month compared with a day inside that month:
+
+    July 2023 vs 21 July 2023
+    gap = 0
+    score = (2/3) * 1 = 0.67
+
+6. Year compared with a day inside that year:
+
+    2023 vs 21 July 2023
+    gap = 0
+    score = (1/3) * 1 = 0.33
+
+Two useful properties
+~~~~~~~~~~~~~~~~~~~~~
+
+1. If the gap is zero, C3 gives the same score as the original FLORA
+   precision rule.
+2. The tau = 0 experiment is treated as the plain-FLORA control. The formula
+   above is not evaluated by dividing by zero; the implementation uses the
+   original FLORA date rule for this control setting.
+
+
+5. WHERE C3 IS ADDED TO FLORA
+-----------------------------
+
+C3 affects two points in the process.
+
+A. Steps 1–2: literal matching
+
+C3 calculates graded date similarities for ReliefWeb and EM-DAT dates within
+the chosen tau window.
+
+Instead of storing only an exact-date match or zero, it can store a score such
+as 0.90 for dates three days apart when tau = 30.
+
+B. Step 9: preserve the graded date scores after best-partner selection
+
+FLORA repeatedly performs its best-partner selection. That step can remove
+candidate date-pair scores that C3 has calculated.
+
+To prevent the graded date scores from being lost, C3 writes them back after
+the best-partner step in each round.
+
+The write-back rule is:
+
+    new_score(d1,d2) =
+        max(old_score(d1,d2), similarity_C3(d1,d2))
+
+This means:
+- if the old score is higher, keep it;
+- if the C3 score is higher, use the C3 score;
+- never lower an existing score.
+
+The score also stays at or below 1.
+
+Why this matters:
+FLORA's convergence argument relies on scores not decreasing and remaining
+bounded. Using max for write-back preserves those properties.
+
+What stays unchanged:
+- candidate search;
+- relation lists;
+- functionality;
+- the main entity rule;
+- alpha = 3;
+- theta_r = 0.1;
+- epsilon = 0.01.
+
+In simple words:
+C3 calculates more useful date scores and makes sure FLORA does not lose those
+scores when it repeats the matching process.
+
+
+6. OUTPUT: WHAT DOES THE SYSTEM PRODUCE?
+----------------------------------------
+
+FLORA produces matched entity pairs with scores. A simplified example is:
+
+    ReliefWeb event ID
+        owl:sameAs
+    EM-DAT event ID
+        score: 0.84
+
+For evaluation, the experiment:
+1. keeps event-to-event pairs;
+2. ranks EM-DAT candidates for each ReliefWeb event;
+3. evaluates the ranking using Hits@1 and MRR;
+4. applies the bilateral best-partner rule and entity threshold theta_e to
+   obtain predictions for precision, recall and F1.
+
+Evaluation measures
+~~~~~~~~~~~~~~~~~~~
+
+Precision:
+Of all predicted matches, what fraction are correct?
+
+    Precision = correct predictions / all predictions
+
+Recall:
+Of all gold-matched events, what fraction did the system find?
+
+    Recall = correct predictions / number of gold matches
+
+F1:
+A combined measure of precision and recall.
+
+    F1 = 2 * Precision * Recall / (Precision + Recall)
+
+Hits@1:
+How often is the correct match ranked first?
+
+MRR:
+Mean reciprocal rank. For each event, take 1 divided by the rank of its true
+match, then average these values.
+
+Example for plain FLORA:
+97 correct predictions out of 204 predictions:
+
+    Precision = 97/204 = 0.475
+
+97 correct predictions out of 195 gold-matched events:
+
+    Recall = 97/195 = 0.497
+
+
+7. EXPERIMENTS WE RAN
+---------------------
+
+A. Tau values
+
+We tested:
+
+    tau = 0, 7, 15, 30, 60, 90 days
+
+Tau = 0 is the plain-FLORA control.
+
+B. Entity threshold values
+
+We tested:
+
+    theta_e = 0, 0.1, 0.2, ..., 0.9, 0.95
+
+C. Two reporting settings
+
+Fixed settings:
+- tau = 30 days
+- theta_e = 0.1 (FLORA's default)
+
+These were chosen before the experiment. The 30-day window was selected to
+match the window used by our rule-based baseline.
+
+Development-tuned settings:
+- choose the best settings on the development split;
+- plain FLORA also receives a fair threshold-tuning opportunity.
+
+For C3, the best reported development setting was:
+- tau = 60 days
+- theta_e = 0.3
+
+Technical notes:
+- C3 requires FLORA's ordinary non-compact storage mode.
+- Plain FLORA was rerun in the same mode for a fair comparison.
+- The non-compact baseline F1 is 0.486. The default compact mode had F1 0.491;
+  two development decisions differ, most likely because of tie-breaking.
+- Each run takes approximately 3–6 minutes on CPU, using one worker per stage.
+
+
+8. MAIN RESULTS ON THE DEVELOPMENT SPLIT
+----------------------------------------
+
+System                                  Precision  Recall  F1     Hits@1  MRR
+--------------------------------------------------------------------------------
+Plain FLORA (theta_e = 0.1)             0.475      0.497   0.486  0.497   0.585
+Plain FLORA tuned (theta_e = 0.8)       0.788      0.456   0.578  0.497   0.585
+FLORA + C3 fixed (tau=30, theta=0.1)    0.647      0.733   0.688  0.749   0.797
+FLORA + C3 tuned (tau=60, theta=0.3)    0.728      0.836   0.778  0.841   0.879
+
+Main finding:
+- Plain FLORA F1: 0.486
+- FLORA + C3 fixed F1: 0.688
+- FLORA + C3 tuned F1: 0.778
+
+So F1 increased by:
+- 0.202 with fixed C3 settings compared with the 0.486 baseline;
+- 0.292 with tuned C3 settings compared with the 0.486 baseline.
+
+The tuned C3 result also ranked the true match first for 84.1% of events
+(Hits@1 = 0.841), compared with 49.7% for plain FLORA.
+
+
+9. HOW TAU AFFECTED THE RESULTS
+-------------------------------
+
+These results use theta_e = 0.1:
+
+    Tau (days)       F1       Hits@1
+    --------------------------------
+    0                0.486    0.497
+    7                0.636    0.672
+    15               0.654    0.713
+    30               0.688    0.749
+    60               0.776    0.841
+    90               0.770    0.831
+
+Interpretation:
+Allowing a larger date gap improved matching up to around 60 days. At 90 days,
+performance dropped slightly. A possible reason is that a wider window gives
+some similarity to unrelated events as well.
+
+This shows why tau needs to be selected carefully: too small may miss genuine
+matches; too large may introduce false similarities.
+
+
+10. WHICH EVENTS CHANGED?
+-------------------------
+
+For tau = 30, compared with plain FLORA:
+
+    Previously wrong, now correct       51 events
+    Previously correct, now wrong        2 events
+    Still wrong                          49 events
+
+This means C3 corrected many of the baseline's wrong rankings, but it did not
+solve every event-alignment error.
+
+
+11. STATISTICAL SIGNIFICANCE
+----------------------------
+
+A paired bootstrap test was used to check whether the improvements were likely
+to be more than random variation across the development events.
+
+Comparison                              F1 difference     95% interval
+----------------------------------------------------------------------------
+C3 fixed vs plain FLORA                 +0.201            [0.142, 0.263]
+C3 tuned vs plain FLORA tuned            +0.200            [0.135, 0.269]
+C3 fixed vs embedding-only baseline      -0.024            [-0.082, 0.032]
+C3 tuned vs embedding-only baseline      +0.066            [0.021, 0.111]
+
+How to read this:
+- If the 95% interval does not include zero, the observed difference is
+  statistically significant under this test.
+- Both C3-versus-plain-FLORA comparisons have intervals above zero.
+- Fixed C3 versus embedding-only includes zero, so that comparison is not
+  statistically significant.
+- Tuned C3 versus embedding-only has an interval above zero.
+
+These significance results are for the development evaluation described in
+the experiment, not a substitute for a separate final test-set evaluation.
+
+
+12. COMPARISON WITH OTHER BASELINES
+-----------------------------------
+
+Development F1 on the same frozen inputs:
+
+    PARIS                              0.429
+    Plain FLORA                        0.486
+    Plain FLORA, dev-tuned             0.578
+    Phi-4-mini (LLM aligner)            0.646
+    Rule-based matcher                 0.684
+    FLORA + C3, fixed                  0.688
+    Embedding-only                     0.712
+    Qwen2.5-7B (LLM aligner)            0.746
+    FLORA + C3, dev-tuned              0.778
+
+For reference, the FLORA implementation reproduced F1 = 0.967 on the paper's
+D-W-15K-V2 benchmark. The disaster dataset exposes a weakness around dates that
+was less problematic on that benchmark.
+
+
+13. LIMITATIONS AND WHAT IS NOT DONE YET
+----------------------------------------
+
+1. These are development results. The test split has not yet been scored.
+   The final test evaluation should be done once, after settings are fixed.
+2. The place-containment part of C3 (for example district within province
+   within country) has not been implemented because the ReliefWeb graph used
+   here only contains countries.
+3. At tau = 30, 49 development events remain wrong. These are one motivation
+   for the next planned extension, C1 context.
+4. C3 is the only extension in this document that has been implemented and
+   evaluated. The other proposed extensions must not be described as completed
+   results.
+
+
+14. HOW TO EXPLAIN VERSION 1 TO A SUPERVISOR
+--------------------------------------------
+
+"We use FLORA as the baseline for aligning disaster knowledge graphs from
+ReliefWeb and EM-DAT. On our data, strict date matching was a major weakness
+because different sources can report slightly different dates for the same
+disaster. We implemented C3, a graded date-matching extension. It gives
+similarity to dates according to their distance rather than requiring exact
+equality. We also preserve these graded date scores after FLORA's best-partner
+step so they remain available during later iterations. On the development
+split, F1 increased from 0.486 with plain FLORA to 0.688 with fixed C3 settings
+and 0.778 with tuned settings. The test split has not yet been evaluated."
+
+
+15. VERSION ROADMAP
+-------------------
+
+Version 1 — completed:
+    C3 graded dates
+    FLORA Steps 1–2, with graded scores preserved after Step 9.
+
+Planned next version:
+    C1 context information (label, type, place, time) — Step 5
+    C4 noisy-fact trust scores — Step 4
+    C2 causal-edge matching — Step 4.5
+    C5 claim status and polarity — Step 5
+    C6 part-of links — Step 9
+    C7 decision log — Step 9 output
+
+These are planned extensions, not completed or evaluated results.
+
+
+16. CODE AND REPRODUCIBILITY NOTES
+----------------------------------
+
+The experiment code is kept in a separate local folder called "Thesis
+Experiment", not in the repository described by the source document.
+
+Files identified in the experiment notes:
+
+    FLORA/src/c3_spatiotemporal.py
+        C3 date rule and write-back step
+
+    FLORA/src/main.py
+        --c3_date_tau flag (0 = plain-FLORA control)
+
+    notebooks/06_c3_graded_dates.ipynb
+        Experiment runs, result tables and tests
+
+Example command from the experiment notes:
+
+    python FLORA/src/main.py ... --compact_kg false --c3_date_tau 60 \
+      --workers 1 --bootstrap_workers 1 --subrelation_workers 1
+
+END OF VERSION 1 — FLORA + C3 GRADED DATES

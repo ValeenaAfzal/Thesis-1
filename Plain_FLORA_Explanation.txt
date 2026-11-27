@@ -1,0 +1,522 @@
+THESIS 1 — PART A
+PLAIN FLORA: A SIMPLE EXPLANATION
+================================
+
+Paper:
+Peng, Bonald, Suchanek, "FLORA: Unsupervised Knowledge Graph Alignment by Fuzzy Logic", ISWC 2025.
+
+Purpose of this file
+--------------------
+This file explains the original FLORA method only. It does not include our C3
+extension or our disaster-dataset experiment results.
+
+All Ali/A101 examples and numerical scores in this file are teaching examples.
+They are included to explain the method; they are not results from the FLORA
+paper or our experiments.
+
+
+1. WHAT IS FLORA?
+-----------------
+
+Imagine that two databases describe many of the same people, places, and events.
+However, they use different names and different relationships.
+
+For example, one database says:
+
+    Ali -- livesIn --> Lahore
+
+The other says:
+
+    A101 -- residesIn --> LHR
+
+A person can understand that Ali and A101 may be the same person, and Lahore
+and LHR may be the same city. A computer needs a method to discover this.
+
+FLORA aligns two knowledge graphs. It tries to discover:
+
+- Entity alignment: which entities in the two graphs refer to the same thing.
+- Relation alignment: which relationships are equivalent or related.
+
+FLORA uses fuzzy-logic rules. These rules give scores between 0 and 1.
+A score of 1 means very strong support; a score near 0 means weak support.
+These scores are degrees of support, not probabilities.
+
+The process repeats because matching entities can help match relations, and
+matching relations can help match more entities.
+
+
+2. OUR SMALL EXAMPLE
+--------------------
+
+Knowledge Graph A:
+
+    Ali      -- birthDate  --> 1990
+    Ali      -- livesIn    --> Lahore
+    Ali      -- occupation --> Engineer
+    Lahore   -- locatedIn  --> Pakistan
+    Ali      -- father     --> Ahmed
+
+Knowledge Graph B:
+
+    A101     -- birthDate  --> 1990
+    A101     -- residesIn  --> LHR
+    A101     -- profession --> Engineer
+    LHR      -- locatedIn  --> Pakistan
+    A101     -- parent     --> P205
+
+What we would like FLORA to discover:
+
+    Ali      <-> A101
+    Lahore   <-> LHR
+    Ahmed    <-> P205
+
+The words "livesIn" and "residesIn" are different, and "father" and "parent"
+are not exactly the same relation. FLORA uses the graph structure and fuzzy
+rules to find supporting evidence.
+
+
+3. THE NINE STEPS
+-----------------
+
+STEP 1–2: LITERAL MATCHING
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Input:
+- Literal values in the graph, such as names, dates, and numbers.
+
+What happens:
+- Names are represented as vectors using language models.
+- For English, the paper's implementation uses PEARL; for multilingual
+  matching it uses LaBSE.
+- Name similarity is measured using cosine similarity. A similarity must
+  reach the paper's threshold (theta_s = 0.7) to count as a match.
+- Dates are compared using their precision:
+    * Same full date: 1
+    * Year-month compared with a day in that month: 2/3
+    * Year compared with a date in that year: 1/3
+    * Otherwise: 0
+- Numbers match when they are equal, allowing a very small rounding tolerance.
+
+Example:
+    1990 compared with 1990                         -> 1
+    1990-05 compared with 1990-05-12                -> 2/3
+    1990 compared with 1990-05-12                   -> 1/3
+
+Output:
+A table of literal similarities. These are initial pieces of evidence used
+by later steps.
+
+Why it matters:
+These initial matches help FLORA begin discovering entity and relation matches.
+
+
+STEP 3: CANDIDATE SEARCH
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Problem:
+If Graph A has 10,000 entities and Graph B has 10,000 entities, comparing every
+entity in A with every entity in B would mean:
+
+    10,000 x 10,000 = 100,000,000 pairs
+
+That is a very large search space.
+
+What FLORA does:
+For an entity in Graph A, FLORA looks for entities in Graph B that have the
+largest number of counterpart triples (facts that appear to correspond across
+the two graphs).
+
+A helpful way to write this idea is:
+
+    C(t, t') = number of counterpart triples for pair (t, t')
+
+    Candidates(t) = candidates t' with the largest C(t, t')
+
+This is a mathematical restatement of the paper's description, not a separate
+formula explicitly introduced by the paper.
+
+Example:
+
+    Candidate for Ali     Counterpart triples
+    A101                  3
+    A205                  2
+    A309                  1
+
+A101 is the most promising candidate.
+
+Output:
+A shortlist of candidate pairs.
+
+Important:
+Candidate search does not make the final decision. It only reduces the number
+of pairs that need further consideration.
+
+
+STEP 4: EXAMINE RELATIONSHIPS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+FLORA examines groups of facts together. A group can be more identifying than
+one fact by itself.
+
+4.1 Relation lists
+
+A relation list can be written as:
+
+    R = (r1, r2, ..., rn)
+    H = (h1, h2, ..., hn)
+
+The condition that all the corresponding facts exist is:
+
+    R(H,t) = r1(h1,t) AND r2(h2,t) AND ... AND rn(hn,t)
+
+In plain words:
+Does entity t have all these relationships from the listed head entities?
+
+In the original FLORA setting, this is a yes/no condition:
+- 1 means all required facts exist.
+- 0 means they do not all exist.
+
+It is not itself a fuzzy similarity score.
+
+Why combine facts?
+A birth date alone may be shared by many people. A family name alone may also
+be shared by many people. But the combination of birth date and family name
+may identify someone much more effectively.
+
+
+4.2 Global functionality
+
+Global functionality asks:
+
+"Across the whole graph, how identifying is this relation list?"
+
+The formula is:
+
+    fun(R) =
+      number of distinct H combinations that have at least one t
+      -----------------------------------------------------------
+      number of all (H,t) pairs
+
+Example:
+
+    Birth date     Family name     Person
+    1990           Khan            Ali
+    1990           Khan            Ahmed
+    1991           Ali             Sara
+    1992           Khan            Bilal
+
+There are 3 distinct (birth date, family name) combinations and 4 (H,t)
+pairs.
+
+Therefore:
+
+    fun(R) = 3/4 = 0.75
+
+A higher value means the relation list is generally more identifying.
+
+
+4.3 Local functionality
+
+Local functionality asks:
+
+"For this particular H combination, how many entities t does it identify?"
+
+Formula:
+
+    fun(R,H) = 1 / number of entities t for which R(H,t) holds
+
+Example:
+- If a particular H combination points to 3 entities, local functionality is
+  1/3.
+- If it points to only 1 entity, local functionality is 1.
+
+Difference:
+- Global functionality measures how identifying the relation list is overall.
+- Local functionality measures how identifying it is for this particular
+  combination of head entities.
+
+
+4.4 Subrelation alignment
+
+Some relations are related but not identical.
+
+Example:
+
+    father is a subrelation of parent
+
+    father(x,y) => parent(x,y)
+
+Every father is a parent, but not every parent is a father.
+
+FLORA first compares individual facts. If the head entities and tail entities
+match, that gives evidence that the relations correspond.
+
+The fact-level rule is:
+
+    r(h,t) AND r'(h',t') AND h matches h' AND t matches t'
+        => evidence that r and r' correspond for this fact
+
+The fact-level score is:
+
+    score = min(score(h,h'), score(t,t'))
+
+Example:
+
+    score(Ali, A101) = 0.90
+    score(Ahmed, P205) = 0.85
+
+Then:
+
+    fact-level relation score = min(0.90, 0.85) = 0.85
+
+FLORA then combines evidence from multiple facts to estimate whether one
+relation is a subrelation of another.
+
+It uses the alpha-mean:
+
+    alpha_mean(x1,...,xn) =
+        min(1, alpha * (x1 + ... + xn) / n)
+
+Example:
+Fact scores are 1.0, 0.8, 0.6, 0.4 and alpha = 3.
+
+    Average = (1.0 + 0.8 + 0.6 + 0.4) / 4 = 0.7
+    alpha-mean = min(1, 3 * 0.7) = 1
+
+Why use alpha?
+Knowledge graphs can be incomplete. A missing fact does not necessarily mean
+the fact is false. Alpha-mean allows FLORA to give some benefit of the doubt.
+If alpha is too large, however, it may create incorrect relation matches.
+
+Direction matters:
+    father is a subrelation of parent
+does not mean:
+    parent is a subrelation of father
+
+FLORA considers the two directions separately. If both directions hold, the
+relations can be treated as equivalent.
+
+
+STEP 5: CALCULATE ENTITY-MATCHING EVIDENCE
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This is the main entity-alignment rule (Equation 1 in the paper).
+
+In plain words, FLORA asks:
+
+1. Do the relevant facts exist in Graph A?
+2. Do the corresponding facts exist in Graph B?
+3. Do the connected/head entities match?
+4. Are the relation lists similar?
+5. Are these relation lists identifying overall?
+6. Are they identifying for these particular entities?
+
+The rule combines these conditions using the minimum.
+
+The main idea can be written as:
+
+    entity match score =
+      min(fact-existence evidence,
+          head-list similarity,
+          relation-list similarity,
+          global functionality A,
+          local functionality A,
+          global functionality B,
+          local functionality B)
+
+The head-list similarity uses the harmonic mean:
+
+    Hmean(x1,...,xn) = n / (1/x1 + ... + 1/xn)
+
+Example:
+
+    Hmean(0.9, 0.8, 0.7) = approximately 0.794
+
+The harmonic mean is more affected by weak values than the ordinary average.
+
+Relation-list similarity also uses the harmonic mean to combine the
+similarities of the individual relations.
+
+Example teaching values:
+
+    Head-list similarity       0.794
+    Relation-list similarity   0.818
+    Global functionality A     0.90
+    Global functionality B     0.85
+    Local functionality A      1.00
+    Local functionality B      1.00
+    Fact-existence checks      1.00 and 1.00
+
+The final score is the minimum:
+
+    min(1, 1, 0.794, 0.818, 0.90, 0.85, 1, 1) = 0.794
+
+Why minimum?
+Because FLORA requires all the important conditions to provide support.
+One very weak condition can limit the final score.
+
+Remember:
+0.794 is a fuzzy degree of support, not a 79.4% probability.
+
+
+STEP 6: APPLY FUZZY-LOGIC RULES
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Several rules may support the same match.
+
+FLORA keeps the strongest score:
+
+    score(x) = max(score from rule 1,
+                   score from rule 2,
+                   score from rule 3)
+
+Example:
+
+    Rule 1 gives 0.65
+    Rule 2 gives 0.80
+    Rule 3 gives 0.72
+
+Stored score = 0.80
+
+FLORA's scores start at zero and are updated so that a new rule cannot reduce
+an existing score:
+
+    new_score = max(old_score, rule_strength)
+
+Example:
+
+    0.00 -> 0.60 -> 0.80 -> 0.80
+
+Different mathematical operations have different jobs:
+
+- Minimum: all conditions in a rule must support the conclusion.
+- Harmonic mean: combines several head or relation similarities.
+- Alpha-mean: combines subrelation evidence despite graph incompleteness.
+- Maximum: keeps the strongest support from alternative rules.
+
+
+STEP 7: REPEAT — ENTITY AND RELATION MATCHING HELP EACH OTHER
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This is a feedback loop.
+
+First, entity matches help relation matching.
+
+Example:
+If:
+
+    Ali matches A101 with score 0.80
+    Ahmed matches P205 with score 0.75
+
+Then the facts:
+
+    father(Ali, Ahmed)
+    parent(A101, P205)
+
+provide fact-level evidence:
+
+    min(0.80, 0.75) = 0.75
+
+This supports the idea that father is related to parent.
+
+Second, relation matches help entity matching.
+
+Once FLORA has evidence that father and parent are related, that relation
+similarity can help it identify other people connected by those relations.
+
+So the process repeats:
+- entity evidence improves relation evidence;
+- relation evidence improves entity evidence.
+
+
+STEP 8: CONVERGENCE — WHEN DOES FLORA STOP?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+FLORA repeats the rules until the scores stop changing meaningfully.
+
+The paper's convergence result relies on aggregation functions being:
+- continuous; and
+- non-decreasing.
+
+The scores:
+- start at zero;
+- do not decrease;
+- stay at or below 1.
+
+A sequence that only increases and is bounded above must settle at a limit.
+That stable result is called a fixed point.
+
+In practice, the implementation can stop when the increase in the total score
+between rounds is smaller than a chosen epsilon:
+
+    S(next round) - S(current round) < epsilon
+
+The repository's described setting uses epsilon = 0.01.
+
+Important:
+This is not neural-network training. FLORA is repeatedly applying fuzzy rules;
+it is not learning neural-network weights through backpropagation.
+
+
+STEP 9: PRODUCE FINAL ALIGNMENTS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Entities:
+FLORA selects the best candidate for an entity and applies an entity threshold
+(theta_e).
+
+Conceptually:
+
+    Keep the highest-scoring partner if its score > theta_e
+
+Important implementation detail:
+The released code uses a bilateral best-partner rule. A pair is retained only
+when each entity is the other's top choice. In practice, this makes entity
+matching one-to-one.
+
+Example:
+
+    Ali -> A101 score 0.95
+    Ali -> A205 score 0.70
+    Ali -> A309 score 0.40
+
+A101 is the best candidate for Ali. The pair must also satisfy the reverse
+best-partner condition and the threshold.
+
+Relations:
+Relations are not restricted to one partner in the same way. A general
+relation may correspond to several more specific relations.
+
+Examples:
+- parent can be a superrelation of father.
+- parent can be a superrelation of mother.
+- If both directions hold, the relations are equivalent.
+
+Example teaching output:
+
+    Ali       <-> A101       0.95
+    Lahore    <-> LHR        0.85
+    Ahmed     <-> P205       0.78
+
+
+FINAL SUMMARY
+-------------
+
+Step 1–2: Compare literal values such as names, dates and numbers.
+Step 3:    Shortlist likely entity partners.
+Step 4:    Examine relation lists, functionality and subrelations.
+Step 5:    Calculate entity-match evidence.
+Step 6:    Combine rule scores using fuzzy logic.
+Step 7:    Repeat entity and relation alignment because they help each other.
+Step 8:    Stop when the scores converge.
+Step 9:    Select final entity matches and relation alignments.
+
+Five important points:
+1. Candidate search only shortlists; it does not make the final decision.
+2. A group of facts can identify an entity better than one fact alone.
+3. Functionality measures how identifying a relation list is; it is not a
+   similarity score.
+4. Minimum, harmonic mean, alpha-mean and maximum have different jobs.
+5. Entity and relation alignment improve each other through repeated rules.
+
+END OF PART A — PLAIN FLORA
